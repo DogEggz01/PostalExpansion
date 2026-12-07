@@ -156,18 +156,34 @@ namespace PostalExpansion
 		private static readonly MethodInfo GenerateMailMissionMethod =
 			AccessTools.Method(typeof(IslandMissionOffice), "GenerateMailMission");
 
-		private static readonly HashSet<Port> Sent = new HashSet<Port>();
+		private static readonly HashSet<Port> Offered = new HashSet<Port>();
 
 		internal static void AddMissions(Port origin, List<Mission> missions)
 		{
 			if (origin == null ||
 				missions == null ||
-				GenerateMailMissionMethod == null)
+				GenerateMailMissionMethod == null ||
+				PrefabsDirectory.instance == null)
 			{
 				return;
 			}
 
-			Sent.Clear();
+			ShipItem mail = PrefabsDirectory.instance.GetGood(RegularMailGoodIndex);
+			if (mail == null)
+			{
+				return;
+			}
+
+			Offered.Clear();
+			GameObject mailPrefab = mail.gameObject;
+			foreach (Mission offer in missions)
+			{
+				if (offer != null && offer.goodPrefab == mailPrefab && offer.destinationPort != null)
+				{
+					Offered.Add(offer.destinationPort);
+				}
+			}
+
 			if (PostalPorts.Has(origin, PortFlags.SendRange) && Port.ports != null)
 			{
 				Port[] own = origin.GetDestinationPorts();
@@ -176,10 +192,9 @@ namespace PostalExpansion
 					if (destination != null &&
 						destination != origin &&
 						!Contains(own, destination) &&
-						!PostalPorts.Has(destination, PortFlags.NoExpress) &&
-						AddMission(origin, destination, missions))
+						!PostalPorts.Has(destination, PortFlags.NoExpress))
 					{
-						Sent.Add(destination);
+						AddMission(origin, destination, missions);
 					}
 				}
 			}
@@ -187,7 +202,7 @@ namespace PostalExpansion
 			foreach (PortRow row in PostalPorts.MailRows)
 			{
 				Port destination = PostalPorts.Find(row);
-				if (destination == null || Sent.Contains(destination))
+				if (destination == null || Offered.Contains(destination))
 				{
 					continue;
 				}
@@ -228,17 +243,21 @@ namespace PostalExpansion
 			AddMission(origin, destination, missions);
 		}
 
-		private static bool AddMission(Port origin, Port destination, List<Mission> missions)
+		private static void AddMission(Port origin, Port destination, List<Mission> missions)
 		{
-			var office = origin.GetComponent<IslandMissionOffice>();
-			PrefabsDirectory directory = PrefabsDirectory.instance;
 			if (destination == null ||
 				destination == origin ||
-				office == null ||
-				directory == null ||
+				Offered.Contains(destination) ||
 				CurrencyMarket.instance == null)
 			{
-				return false;
+				return;
+			}
+
+			var office = origin.GetComponent<IslandMissionOffice>();
+			PrefabsDirectory directory = PrefabsDirectory.instance;
+			if (office == null || directory == null)
+			{
+				return;
 			}
 
 			float distance = Mission.GetDistance(origin, destination);
@@ -248,7 +267,7 @@ namespace PostalExpansion
 				!PostalMail.IsWithinVanillaReputationRange(origin, distance) ||
 				PostalMail.PlayerHasMission(origin, destination, mail.gameObject))
 			{
-				return false;
+				return;
 			}
 
 			var mission = GenerateMailMissionMethod.Invoke(
@@ -256,7 +275,7 @@ namespace PostalExpansion
 				new object[] { mailGood, destination, distance, 0 }) as Mission;
 			if (mission == null)
 			{
-				return false;
+				return;
 			}
 
 			mission.totalPrice = CurrencyMarket.instance.GetSellPriceInCurrency(
@@ -265,7 +284,7 @@ namespace PostalExpansion
 				false);
 			mission.pricePerKm = mission.totalPrice / mission.distance;
 			missions.Add(mission);
-			return true;
+			Offered.Add(destination);
 		}
 
 		private static bool Contains(Port[] ports, Port port)
