@@ -14,12 +14,11 @@ namespace PostalExpansion
 {
 	[BepInPlugin(PluginGuid, PluginName, PluginVersion)]
 	[BepInDependency(NandTweaksCompatibility.PluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
-	[BepInDependency(ModdedPortMail.TamarackGuid, BepInDependency.DependencyFlags.SoftDependency)]
 	public class Plugin : BaseUnityPlugin
 	{
 		internal const string PluginGuid = "com.DogEggz.postalexpansion";
 		internal const string PluginName = "Postal Expansion";
-		internal const string PluginVersion = "1.1.5";
+		internal const string PluginVersion = "1.1.6";
 
 		private const float DefaultRegularMailRewardMultiplier = 2f;
 		private const float DefaultRegularMailReputationMultiplier = 4.5f;
@@ -50,8 +49,6 @@ namespace PostalExpansion
 		private void Awake()
 		{
 			BindConfiguration();
-			ModdedPortMail.TamarackLoaded =
-				BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(ModdedPortMail.TamarackGuid);
 			harmony = new Harmony(PluginGuid);
 			harmony.PatchAll(Assembly.GetExecutingAssembly());
 			NandTweaksCompatibility.Apply(harmony);
@@ -140,44 +137,267 @@ namespace PostalExpansion
 		public object DefaultValue;
 	}
 
-	internal static class SailwindPortIndex
+	[Flags]
+	internal enum PortFlags
 	{
-		internal const int GoldRockCity = 0;
-		internal const int AlNilem = 1;
-		internal const int Neverdin = 2;
-		internal const int AlbacoreTown = 3;
-		internal const int AlchemistsIsland = 4;
-		internal const int AlAnkhAcademy = 5;
-		internal const int Oasis = 6;
-		internal const int TestPort = 7;
-		internal const int DragonCliffs = 9;
-		internal const int Sanctuary = 10;
-		internal const int CrabBeach = 11;
-		internal const int NewPort = 12;
-		internal const int SageHills = 13;
-		internal const int SerpentIsle = 14;
-		internal const int FortAestrin = 15;
-		internal const int Sunspire = 16;
-		internal const int MountMalefic = 17;
-		internal const int SirenSong = 18;
-		internal const int Eastwind = 19;
-		internal const int HappyBay = 20;
-		internal const int Chronos = 21;
-		internal const int KiciaBay = 22;
-		internal const int FireFishTown = 23;
-		internal const int Onna = 24;
-		internal const int Senna = 25;
-		internal const int AestraAbbey = 26;
-		internal const int FeyValley = 27;
-		internal const int FireflyGrotto = 28;
-		internal const int TurtleIsland = 29;
-		internal const int DeadCove = 30;
-		internal const int OldAnkhTown = 31;
-		internal const int MirageMountain = 32;
-		internal const int SaffronIsland = 33;
+		None = 0,
+		Hard = 1,
+		NoOffer = 2,
+		NoExpress = 4,
+		NoGolden = 8,
+		SendRange = 16
+	}
 
-		// Added by the Better Ports mod (its object "port 67 Bottleneck"); absent without it.
-		internal const int BetterPortsBottleneck = 67;
+	internal sealed class PortRow
+	{
+		internal int Port = -1;
+		internal string Name;
+		internal int Region;
+		internal PortFlags Flags;
+		internal string Mod;
+		internal string Mail;
+		internal int Found = -1;
+		private bool? modLoaded;
+
+		internal bool Matches(Port port)
+		{
+			return port != null &&
+				(Port < 0 || port.portIndex == Port) &&
+				(int)port.region == Region &&
+				ModLoaded() &&
+				string.Equals(port.GetPortName(), Name, StringComparison.OrdinalIgnoreCase);
+		}
+
+		internal bool ModLoaded()
+		{
+			if (Mod.Length == 0)
+			{
+				return true;
+			}
+
+			if (modLoaded == null)
+			{
+#pragma warning disable SW016
+				modLoaded = BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Mod);
+#pragma warning restore SW016
+			}
+
+			return modLoaded.Value;
+		}
+	}
+
+	internal static class PostalPorts
+	{
+		internal const string ListMail = "list";
+		internal const string RangeMail = "range";
+		private const string TableName = "PostalExpansion.Data.ports.csv";
+		private const string Header = "port,name,region,flags,mod,mail";
+
+		private static Dictionary<int, PortRow> numbered;
+		private static List<PortRow> named;
+		private static List<PortRow> mail;
+		private static readonly HashSet<int> Logged = new HashSet<int>();
+
+		internal static List<PortRow> MailRows
+		{
+			get
+			{
+				Load();
+				return mail;
+			}
+		}
+
+		internal static bool Has(Port port, PortFlags flag)
+		{
+			return (FlagsOf(port) & flag) != 0;
+		}
+
+		internal static PortFlags FlagsOf(Port port)
+		{
+			PortRow row = RowOf(port);
+			return row != null ? row.Flags : PortFlags.None;
+		}
+
+		internal static PortRow RowOf(Port port)
+		{
+			if (port == null)
+			{
+				return null;
+			}
+
+			Load();
+			numbered.TryGetValue(port.portIndex, out PortRow row);
+			if (row != null && row.Matches(port))
+			{
+				return row;
+			}
+
+			foreach (PortRow candidate in named)
+			{
+				if (candidate.Matches(port))
+				{
+					return candidate;
+				}
+			}
+
+			if (Logged.Add(port.portIndex))
+			{
+				string game = "Postal Expansion: port " + port.portIndex + " '" + port.GetPortName() + "' (region " + (int)port.region + ")";
+				Debug.Log(row == null
+					? game + " has no row in the port table; it gets the general mail."
+					: game + " does not match its row in the port table ('" + row.Name + "', region " + row.Region + "); it gets the general mail.");
+			}
+
+			return null;
+		}
+
+		internal static Port Find(PortRow row)
+		{
+			Port[] ports = Port.ports;
+			if (ports == null || !row.ModLoaded())
+			{
+				return null;
+			}
+
+			int index = row.Port >= 0 ? row.Port : row.Found;
+			if (index >= 0 && index < ports.Length && row.Matches(ports[index]))
+			{
+				return ports[index];
+			}
+
+			row.Found = -1;
+			if (row.Port >= 0)
+			{
+				return null;
+			}
+
+			for (int i = 0; i < ports.Length; i++)
+			{
+				if (row.Matches(ports[i]))
+				{
+					row.Found = i;
+					return ports[i];
+				}
+			}
+
+			return null;
+		}
+
+		private static void Load()
+		{
+			if (numbered != null)
+			{
+				return;
+			}
+
+			var byNumber = new Dictionary<int, PortRow>();
+			var byName = new List<PortRow>();
+			var withMail = new List<PortRow>();
+			using (Stream stream = typeof(PostalPorts).Assembly.GetManifestResourceStream(TableName))
+			{
+				if (stream == null)
+				{
+					throw new InvalidDataException("Postal Expansion: " + TableName + " is not in the DLL.");
+				}
+
+				using (var reader = new StreamReader(stream))
+				{
+					int line = 1;
+					if (reader.ReadLine() != Header)
+					{
+						throw Bad(line, "the header is not " + Header);
+					}
+
+					for (string text = reader.ReadLine(); text != null; text = reader.ReadLine())
+					{
+						line++;
+						if (text.Length == 0)
+						{
+							continue;
+						}
+
+						PortRow row = Parse(text, line);
+						if (row.Port < 0)
+						{
+							byName.Add(row);
+						}
+						else if (byNumber.ContainsKey(row.Port))
+						{
+							throw Bad(line, "port " + row.Port + " has two rows");
+						}
+						else
+						{
+							byNumber.Add(row.Port, row);
+						}
+
+						if (row.Mail.Length > 0)
+						{
+							withMail.Add(row);
+						}
+					}
+				}
+			}
+
+			named = byName;
+			mail = withMail;
+			numbered = byNumber;
+		}
+
+		private static PortRow Parse(string text, int line)
+		{
+			string[] cells = text.Split(',');
+			if (cells.Length != 6)
+			{
+				throw Bad(line, "it has " + cells.Length + " cells, not 6");
+			}
+
+			var row = new PortRow { Name = cells[1], Mod = cells[4], Mail = cells[5] };
+			if (cells[0].Length > 0 && (!int.TryParse(cells[0], out row.Port) || row.Port < 0))
+			{
+				throw Bad(line, "the port is not a number");
+			}
+
+			if (row.Name.Length == 0 || !int.TryParse(cells[2], out row.Region) || row.Region < 0)
+			{
+				throw Bad(line, "it has no name or region");
+			}
+
+			foreach (string flag in cells[3].Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				row.Flags |= ParseFlag(flag, line);
+			}
+
+			if (row.Mail.Length > 0 && row.Mail != ListMail && row.Mail != RangeMail)
+			{
+				throw Bad(line, "the mail rule " + row.Mail + " is unknown");
+			}
+
+			return row;
+		}
+
+		private static PortFlags ParseFlag(string flag, int line)
+		{
+			switch (flag)
+			{
+				case "hard":
+					return PortFlags.Hard;
+				case "nooffer":
+					return PortFlags.NoOffer;
+				case "noexpress":
+					return PortFlags.NoExpress;
+				case "nogolden":
+					return PortFlags.NoGolden;
+				case "sendrange":
+					return PortFlags.SendRange;
+				default:
+					throw Bad(line, "the flag " + flag + " is unknown");
+			}
+		}
+
+		private static InvalidDataException Bad(int line, string why)
+		{
+			return new InvalidDataException("Postal Expansion: " + TableName + " line " + line + ": " + why + ".");
+		}
 	}
 
 	internal static class PostalPrefabRegistration

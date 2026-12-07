@@ -151,16 +151,12 @@ namespace PostalExpansion
 
 	internal static class ModdedPortMail
 	{
-		private const string BottleneckObjectName = "port 67 Bottleneck";
-		internal const string TamarackGuid = "com.dixiecapt.sailwind.martellotower";
-		private const string TamarackPortName = "Tamarack";
 		private const int RegularMailGoodIndex = 51;
 
 		private static readonly MethodInfo GenerateMailMissionMethod =
 			AccessTools.Method(typeof(IslandMissionOffice), "GenerateMailMission");
 
-		internal static bool TamarackLoaded;
-		private static int tamarackIndex = -1;
+		private static readonly HashSet<Port> Sent = new HashSet<Port>();
 
 		internal static void AddMissions(Port origin, List<Mission> missions)
 		{
@@ -171,20 +167,46 @@ namespace PostalExpansion
 				return;
 			}
 
-			AddBottleneckMission(origin, missions);
-			Port tamarack = GetTamarack();
-			if (!Contains(origin.GetDestinationPorts(), tamarack))
+			Sent.Clear();
+			if (PostalPorts.Has(origin, PortFlags.SendRange) && Port.ports != null)
 			{
-				AddMission(origin, tamarack, missions);
+				Port[] own = origin.GetDestinationPorts();
+				foreach (Port destination in Port.ports)
+				{
+					if (destination != null &&
+						destination != origin &&
+						!Contains(own, destination) &&
+						!PostalPorts.Has(destination, PortFlags.NoExpress) &&
+						AddMission(origin, destination, missions))
+					{
+						Sent.Add(destination);
+					}
+				}
+			}
+
+			foreach (PortRow row in PostalPorts.MailRows)
+			{
+				Port destination = PostalPorts.Find(row);
+				if (destination == null || Sent.Contains(destination))
+				{
+					continue;
+				}
+
+				if (row.Mail == PostalPorts.ListMail)
+				{
+					AddListMission(origin, destination, missions);
+				}
+				else if (!Contains(origin.GetDestinationPorts(), destination))
+				{
+					AddMission(origin, destination, missions);
+				}
 			}
 		}
 
-		private static void AddBottleneckMission(Port origin, List<Mission> missions)
+		private static void AddListMission(Port origin, Port destination, List<Mission> missions)
 		{
-			Port bottleneck = GetBottleneck();
-			if (bottleneck == null ||
-				!Contains(bottleneck.GetDestinationPorts(), origin) ||
-				Contains(origin.GetDestinationPorts(), bottleneck))
+			if (!Contains(destination.GetDestinationPorts(), origin) ||
+				Contains(origin.GetDestinationPorts(), destination))
 			{
 				return;
 			}
@@ -192,22 +214,21 @@ namespace PostalExpansion
 			var market = origin.GetComponent<IslandMarket>();
 			if (market == null ||
 				market.knownPrices == null ||
-				bottleneck.portIndex >= market.knownPrices.Length)
+				destination.portIndex >= market.knownPrices.Length)
 			{
 				return;
 			}
 
-			// The game offers mail only to a port whose price report this office has approved.
-			PriceReport report = market.knownPrices[bottleneck.portIndex];
+			PriceReport report = market.knownPrices[destination.portIndex];
 			if (report == null || !report.approved)
 			{
 				return;
 			}
 
-			AddMission(origin, bottleneck, missions);
+			AddMission(origin, destination, missions);
 		}
 
-		private static void AddMission(Port origin, Port destination, List<Mission> missions)
+		private static bool AddMission(Port origin, Port destination, List<Mission> missions)
 		{
 			var office = origin.GetComponent<IslandMissionOffice>();
 			PrefabsDirectory directory = PrefabsDirectory.instance;
@@ -217,7 +238,7 @@ namespace PostalExpansion
 				directory == null ||
 				CurrencyMarket.instance == null)
 			{
-				return;
+				return false;
 			}
 
 			float distance = Mission.GetDistance(origin, destination);
@@ -227,7 +248,7 @@ namespace PostalExpansion
 				!PostalMail.IsWithinVanillaReputationRange(origin, distance) ||
 				PostalMail.PlayerHasMission(origin, destination, mail.gameObject))
 			{
-				return;
+				return false;
 			}
 
 			var mission = GenerateMailMissionMethod.Invoke(
@@ -235,7 +256,7 @@ namespace PostalExpansion
 				new object[] { mailGood, destination, distance, 0 }) as Mission;
 			if (mission == null)
 			{
-				return;
+				return false;
 			}
 
 			mission.totalPrice = CurrencyMarket.instance.GetSellPriceInCurrency(
@@ -244,48 +265,7 @@ namespace PostalExpansion
 				false);
 			mission.pricePerKm = mission.totalPrice / mission.distance;
 			missions.Add(mission);
-		}
-
-		private static Port GetBottleneck()
-		{
-			if (Port.ports == null ||
-				SailwindPortIndex.BetterPortsBottleneck >= Port.ports.Length)
-			{
-				return null;
-			}
-
-			Port port = Port.ports[SailwindPortIndex.BetterPortsBottleneck];
-			return port != null && port.name == BottleneckObjectName ? port : null;
-		}
-
-		private static Port GetTamarack()
-		{
-			if (!TamarackLoaded || Port.ports == null)
-			{
-				return null;
-			}
-
-			if (!IsTamarack(tamarackIndex))
-			{
-				tamarackIndex = -1;
-				for (int i = 0; i < Port.ports.Length && tamarackIndex < 0; i++)
-				{
-					if (IsTamarack(i))
-					{
-						tamarackIndex = i;
-					}
-				}
-			}
-
-			return tamarackIndex >= 0 ? Port.ports[tamarackIndex] : null;
-		}
-
-		private static bool IsTamarack(int index)
-		{
-			return index >= 0 &&
-				index < Port.ports.Length &&
-				Port.ports[index] != null &&
-				Port.ports[index].GetPortName() == TamarackPortName;
+			return true;
 		}
 
 		private static bool Contains(Port[] ports, Port port)
@@ -321,19 +301,6 @@ namespace PostalExpansion
 
 		private static readonly Vector3 ExpressMailSealLocalPosition =
 			new Vector3(0.303f, 0.215f, 0.171f);
-
-		private static readonly HashSet<int> HardPortIndices = new HashSet<int>
-		{
-			SailwindPortIndex.AestraAbbey,
-			SailwindPortIndex.MirageMountain,
-			SailwindPortIndex.OldAnkhTown,
-			SailwindPortIndex.AlbacoreTown,
-			SailwindPortIndex.SageHills,
-			SailwindPortIndex.DeadCove,
-			SailwindPortIndex.Onna,
-			SailwindPortIndex.Senna,
-			SailwindPortIndex.Chronos
-		};
 
 		private static GameObject expressMailPrefab;
 		private static readonly PostalSealVisual ExpressMailSeal = new PostalSealVisual(
@@ -385,8 +352,7 @@ namespace PostalExpansion
 				missions == null ||
 				!EnsureTemplate() ||
 				Port.ports == null ||
-				origin.portIndex == SailwindPortIndex.SaffronIsland ||
-				origin.portIndex == SailwindPortIndex.TestPort)
+				PostalPorts.Has(origin, PortFlags.NoOffer))
 			{
 				return;
 			}
@@ -487,7 +453,7 @@ namespace PostalExpansion
 
 		private static bool IsHardPort(Port port)
 		{
-			return port != null && HardPortIndices.Contains(port.portIndex);
+			return PostalPorts.Has(port, PortFlags.Hard);
 		}
 
 		private static int GetExpressMissionCount(int reputationLevel)
@@ -511,10 +477,13 @@ namespace PostalExpansion
 			var candidates = new List<ExpressMissionDestinationCandidate>();
 			foreach (Port destination in Port.ports)
 			{
-				if (destination == null ||
-					destination == origin ||
-					destination.portIndex == SailwindPortIndex.SaffronIsland ||
-					destination.portIndex == SailwindPortIndex.TestPort)
+				if (destination == null || destination == origin)
+				{
+					continue;
+				}
+
+				PortFlags flags = PostalPorts.FlagsOf(destination);
+				if ((flags & PortFlags.NoExpress) != 0)
 				{
 					continue;
 				}
@@ -529,7 +498,7 @@ namespace PostalExpansion
 					continue;
 				}
 
-				bool hardPort = IsHardPort(destination);
+				bool hardPort = (flags & PortFlags.Hard) != 0;
 				if (!hardPort || reputationLevel >= 4)
 				{
 					candidates.Add(
@@ -857,8 +826,7 @@ namespace PostalExpansion
 		private static bool CanOfferAt(Port origin)
 		{
 			if (origin == null ||
-				origin.portIndex == SailwindPortIndex.SaffronIsland ||
-				origin.portIndex == SailwindPortIndex.TestPort ||
+				PostalPorts.Has(origin, PortFlags.NoOffer) ||
 				PlayerReputation.GetRepLevel(origin.region) < RequiredReputation)
 			{
 				return false;
@@ -879,7 +847,7 @@ namespace PostalExpansion
 			{
 				if (destination == null ||
 					destination == origin ||
-					destination.portIndex == SailwindPortIndex.TestPort ||
+					PostalPorts.Has(destination, PortFlags.NoGolden) ||
 					PlayerAlreadyHasGoldenMission(origin, destination))
 				{
 					continue;
