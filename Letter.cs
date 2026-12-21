@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -16,24 +18,8 @@ namespace PostalExpansion
 			Mission mission,
 			out LetterMissionDefinition definition)
 		{
-			if (AnonymousLetterMissions.TryGetDefinition(
-					mission,
-					out AnonymousLetterMissionDefinition anonymousDefinition))
-			{
-				definition = anonymousDefinition;
-				return true;
-			}
-
-			if (RegisteredLetterMissions.TryGetDefinition(
-					mission,
-					out RegisteredLetterMissionDefinition registeredDefinition))
-			{
-				definition = registeredDefinition;
-				return true;
-			}
-
-			definition = null;
-			return false;
+			return AnonymousLetterMissions.TryGetDefinition(mission, out definition) ||
+				RegisteredLetterMissions.TryGetDefinition(mission, out definition);
 		}
 
 		internal static void MissionDelivered(Mission mission)
@@ -64,31 +50,39 @@ namespace PostalExpansion
 		}
 	}
 
-	internal abstract class LetterMissionDefinition
+	internal sealed class LetterMissionDefinition
 	{
-		protected LetterMissionDefinition(
+		private readonly List<LetterLine> lines = new List<LetterLine>();
+		private List<LetterLine> hideoutLines;
+
+		internal LetterMissionDefinition(
 			string id,
-			string destinationPortName,
+			bool anonymous,
 			int destinationPortIndex,
+			string destinationPortName,
 			Vector3 localPosition,
 			Vector3 localEulerAngles,
 			Vector3 triggerSize,
+			float distanceToOffice,
 			LetterDeliveryWindow deliveryWindow,
 			int[] spawnPortIndices,
 			string locationDescription)
 		{
 			Id = id;
-			DestinationPortName = destinationPortName;
+			Anonymous = anonymous;
 			DestinationPortIndex = destinationPortIndex;
+			DestinationPortName = destinationPortName;
 			LocalPosition = localPosition;
 			LocalEulerAngles = localEulerAngles;
 			TriggerSize = triggerSize;
+			DistanceToOffice = distanceToOffice;
 			DeliveryWindow = deliveryWindow;
 			SpawnPortIndices = spawnPortIndices;
 			LocationDescription = locationDescription;
 		}
 
 		internal string Id { get; }
+		internal bool Anonymous { get; }
 		internal string DestinationPortName { get; }
 		internal int DestinationPortIndex { get; }
 		internal Vector3 LocalPosition { get; }
@@ -97,21 +91,58 @@ namespace PostalExpansion
 		internal LetterDeliveryWindow DeliveryWindow { get; }
 		internal int[] SpawnPortIndices { get; }
 		internal string LocationDescription { get; }
-		internal virtual float DistanceToOffice =>
-			new Vector2(LocalPosition.x, LocalPosition.z).magnitude;
-		internal virtual bool HangsUnderPort => false;
-		internal virtual bool UseDeliveryLocationForRoute => false;
-		internal virtual bool ShowDeliveryCoordinates => false;
-		internal virtual bool HideDestination => false;
+		internal float DistanceToOffice { get; }
+		internal bool HangsUnderPort => Anonymous;
+		internal bool UseDeliveryLocationForRoute => Anonymous;
+		internal bool ShowDeliveryCoordinates => Anonymous;
+		internal bool HideDestination => Anonymous;
 
-		internal abstract string GetDeliveryDialogue(Mission mission);
-
-		protected static int GetOriginPortIndex(Mission mission)
+		internal void AddLine(bool hideout, int[] origins, string text)
 		{
-			return mission?.originPort?.portIndex ?? -1;
+			if (hideout && hideoutLines == null)
+			{
+				hideoutLines = new List<LetterLine>();
+			}
+
+			(hideout ? hideoutLines : lines).Add(new LetterLine(origins, text));
 		}
 
-		protected string UnexpectedOrigin(Mission mission)
+		internal bool HasLines(bool hideout)
+		{
+			return hideout ? hideoutLines != null : lines.Count > 0;
+		}
+
+		internal bool Says(bool hideout, int origin)
+		{
+			return Say(hideout ? hideoutLines : lines, origin) != null;
+		}
+
+		internal string GetDeliveryDialogue(Mission mission)
+		{
+			int origin = mission?.originPort?.portIndex ?? -1;
+			string said = hideoutLines != null && VanillaQuestState.IsHideoutQuestComplete()
+				? Say(hideoutLines, origin)
+				: null;
+			return said ?? Say(lines, origin) ?? UnexpectedOrigin(mission);
+		}
+
+		private static string Say(List<LetterLine> from, int origin)
+		{
+			if (from != null)
+			{
+				foreach (LetterLine line in from)
+				{
+					if (line.Origins == null || Array.IndexOf(line.Origins, origin) >= 0)
+					{
+						return line.Text;
+					}
+				}
+			}
+
+			return null;
+		}
+
+		private string UnexpectedOrigin(Mission mission)
 		{
 			Port origin = mission?.originPort;
 			string originDescription = origin != null
@@ -123,67 +154,246 @@ namespace PostalExpansion
 				" received unexpected origin " + originDescription + ".");
 			return string.Empty;
 		}
-	}
 
-	internal sealed class LetterMissionRegistry<TDefinition>
-		where TDefinition : LetterMissionDefinition
-	{
-		private readonly List<TDefinition> definitions =
-			new List<TDefinition>();
-
-		internal LetterMissionRegistry(
-			string categoryName,
-			params TDefinition[] candidates)
+		private readonly struct LetterLine
 		{
-			var definitionIds = new HashSet<string>(StringComparer.Ordinal);
-			foreach (TDefinition candidate in candidates)
+			internal LetterLine(int[] origins, string text)
 			{
-				if (candidate == null || string.IsNullOrEmpty(candidate.Id))
-				{
-					Debug.LogError(
-						"Postal Expansion: ignored a " + categoryName +
-						" mission without an ID.");
-					continue;
-				}
-
-				if (!definitionIds.Add(candidate.Id))
-				{
-					Debug.LogError(
-						"Postal Expansion: ignored duplicate " + categoryName +
-						" mission ID " + candidate.Id + ".");
-					continue;
-				}
-
-				definitions.Add(candidate);
+				Origins = origins;
+				Text = text;
 			}
-		}
 
-		internal IReadOnlyList<TDefinition> All => definitions;
+			internal int[] Origins { get; }
+			internal string Text { get; }
+		}
 	}
 
 	internal static class LetterMissionDefinitions
 	{
-		private static readonly IReadOnlyList<LetterMissionDefinition> Definitions =
-			BuildDefinitions();
+		private const string TableName = "PostalExpansion.Data.letters.csv";
+
+		private static readonly string[] Headers =
+		{
+			"spot,id,kind,port,name,x,y,z,turnx,turny,turnz,size,office,from,to,hours,origins,place",
+			"line,origins,text",
+			"hideout,origins,text"
+		};
+
+		private static readonly List<LetterMissionDefinition> RegisteredSpots =
+			new List<LetterMissionDefinition>();
+		private static readonly List<LetterMissionDefinition> AnonymousSpots =
+			new List<LetterMissionDefinition>();
+		private static readonly IReadOnlyList<LetterMissionDefinition> Definitions = Load();
 
 		internal static IReadOnlyList<LetterMissionDefinition> All => Definitions;
+		internal static IReadOnlyList<LetterMissionDefinition> Registered => RegisteredSpots;
+		internal static IReadOnlyList<LetterMissionDefinition> Anonymous => AnonymousSpots;
 
-		private static IReadOnlyList<LetterMissionDefinition> BuildDefinitions()
+		private static IReadOnlyList<LetterMissionDefinition> Load()
 		{
-			var definitions = new List<LetterMissionDefinition>();
-			foreach (RegisteredLetterMissionDefinition definition in
-				RegisteredLetterMissionRegistry.All)
+			var ids = new HashSet<string>(StringComparer.Ordinal);
+			LetterMissionDefinition spot = null;
+			int spotLine = 0;
+			using (Stream stream = typeof(LetterMissionDefinitions).Assembly.GetManifestResourceStream(TableName))
 			{
-				definitions.Add(definition);
+				if (stream == null)
+				{
+					throw new InvalidDataException("Postal Expansion: " + TableName + " is not in the DLL.");
+				}
+
+				using (var reader = new StreamReader(stream))
+				{
+					int line = 0;
+					foreach (string header in Headers)
+					{
+						line++;
+						if (reader.ReadLine() != header)
+						{
+							throw Bad(line, "the header is not " + header);
+						}
+					}
+
+					for (string text = reader.ReadLine(); text != null; text = reader.ReadLine())
+					{
+						line++;
+						if (text.Length == 0)
+						{
+							continue;
+						}
+
+						int comma = text.IndexOf(',');
+						string kind = comma < 0 ? text : text.Substring(0, comma);
+						if (kind == "spot")
+						{
+							Finish(spot, spotLine);
+							spot = ParseSpot(text, line);
+							spotLine = line;
+							if (!ids.Add(spot.Id))
+							{
+								throw Bad(line, "the spot " + spot.Id + " has two rows");
+							}
+
+							(spot.Anonymous ? AnonymousSpots : RegisteredSpots).Add(spot);
+						}
+						else if (kind == "line" || kind == "hideout")
+						{
+							if (spot == null)
+							{
+								throw Bad(line, "it comes before any spot row");
+							}
+
+							ParseLine(spot, kind == "hideout", text, line);
+						}
+						else
+						{
+							throw Bad(line, "the row kind " + kind + " is unknown");
+						}
+					}
+				}
 			}
 
-			foreach (AnonymousLetterMissionDefinition definition in
-				AnonymousLetterMissionRegistry.All)
+			Finish(spot, spotLine);
+			var all = new List<LetterMissionDefinition>(RegisteredSpots);
+			all.AddRange(AnonymousSpots);
+			return all.AsReadOnly();
+		}
+
+		private static LetterMissionDefinition ParseSpot(string text, int line)
+		{
+			string[] cells = text.Split(new[] { ',' }, 18);
+			if (cells.Length != 18)
 			{
-				definitions.Add(definition);
+				throw Bad(line, "it has " + cells.Length + " cells, not 18");
 			}
 
-			return definitions.AsReadOnly();
+			bool anonymous = cells[2] == "Anonymous";
+			if (!anonymous && cells[2] != "Registered")
+			{
+				throw Bad(line, "the kind " + cells[2] + " is not Registered or Anonymous");
+			}
+
+			if (cells[1].Length == 0 || !int.TryParse(cells[3], out int port) || port < 0 || cells[4].Length == 0)
+			{
+				throw Bad(line, "it has no id, port number or port name");
+			}
+
+			if (cells[15].Length == 0 || cells[17].Length == 0)
+			{
+				throw Bad(line, "it has no hours or place");
+			}
+
+			if (anonymous == (cells[12].Length == 0))
+			{
+				throw Bad(line, anonymous ? "an Anonymous spot needs its office distance" : "a Registered spot takes no office distance");
+			}
+
+			var position = new Vector3(Number(cells[5], line), Number(cells[6], line), Number(cells[7], line));
+			var turn = new Vector3(Number(cells[8], line), Number(cells[9], line), Number(cells[10], line));
+			float size = Number(cells[11], line);
+			if (size <= 0f)
+			{
+				throw Bad(line, "the size is not above 0");
+			}
+
+			float office = anonymous
+				? Number(cells[12], line)
+				: new Vector2(position.x, position.z).magnitude;
+			var window = new LetterDeliveryWindow(Number(cells[13], line), Number(cells[14], line), cells[15]);
+			return new LetterMissionDefinition(
+				cells[1],
+				anonymous,
+				port,
+				cells[4],
+				position,
+				turn,
+				new Vector3(size, size, size),
+				office,
+				window,
+				Origins(cells[16], line),
+				cells[17]);
+		}
+
+		private static void ParseLine(LetterMissionDefinition spot, bool hideout, string text, int line)
+		{
+			string[] cells = text.Split(new[] { ',' }, 3);
+			if (cells.Length != 3 || cells[2].Length == 0)
+			{
+				throw Bad(line, "it has no origins or text");
+			}
+
+			int[] origins = cells[1] == "*" ? null : Origins(cells[1], line);
+			if (origins == null && spot.HasLines(hideout))
+			{
+				throw Bad(line, "a * row must be its spot's only " + cells[0] + " row");
+			}
+
+			foreach (int origin in origins ?? Array.Empty<int>())
+			{
+				if (Array.IndexOf(spot.SpawnPortIndices, origin) < 0)
+				{
+					throw Bad(line, "the origin " + origin + " is not among the spot's origins");
+				}
+
+				if (spot.Says(hideout, origin))
+				{
+					throw Bad(line, "the origin " + origin + " already has a " + cells[0] + " row");
+				}
+			}
+
+			spot.AddLine(hideout, origins, cells[2]);
+		}
+
+		private static void Finish(LetterMissionDefinition spot, int line)
+		{
+			if (spot == null)
+			{
+				return;
+			}
+
+			foreach (int origin in spot.SpawnPortIndices)
+			{
+				if (!spot.Says(false, origin))
+				{
+					throw Bad(line, "the spot's origin " + origin + " has no line row");
+				}
+			}
+		}
+
+		private static int[] Origins(string cell, int line)
+		{
+			string[] parts = cell.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+			if (parts.Length == 0)
+			{
+				throw Bad(line, "it has no origins");
+			}
+
+			var origins = new int[parts.Length];
+			for (int i = 0; i < parts.Length; i++)
+			{
+				if (!int.TryParse(parts[i], out origins[i]) ||
+					origins[i] < 0 ||
+					Array.IndexOf(origins, origins[i], 0, i) >= 0)
+				{
+					throw Bad(line, "the origin " + parts[i] + " is not a port number, or is written twice");
+				}
+			}
+
+			return origins;
+		}
+
+		private static float Number(string cell, int line)
+		{
+			if (!float.TryParse(cell, NumberStyles.Float, CultureInfo.InvariantCulture, out float value))
+			{
+				throw Bad(line, "'" + cell + "' is not a number");
+			}
+
+			return value;
+		}
+
+		private static InvalidDataException Bad(int line, string why)
+		{
+			return new InvalidDataException("Postal Expansion: " + TableName + " line " + line + ": " + why + ".");
 		}
 	}
 
@@ -199,12 +409,11 @@ namespace PostalExpansion
 		internal string ClaimedOffers { get; }
 	}
 
-	internal sealed class LetterMissionSet<TDefinition>
-		where TDefinition : LetterMissionDefinition
+	internal sealed class LetterMissionSet
 	{
 		private readonly string categoryName;
-		private readonly IReadOnlyList<TDefinition> definitions;
-		private readonly Dictionary<string, TDefinition> definitionsById;
+		private readonly IReadOnlyList<LetterMissionDefinition> definitions;
+		private readonly Dictionary<string, LetterMissionDefinition> definitionsById;
 		private readonly LetterMissionSaveKeys saveKeys;
 		private readonly int requiredReputation;
 		private readonly float dueDayBaseSpeed;
@@ -221,7 +430,7 @@ namespace PostalExpansion
 
 		internal LetterMissionSet(
 			string categoryName,
-			IReadOnlyList<TDefinition> definitions,
+			IReadOnlyList<LetterMissionDefinition> definitions,
 			LetterMissionSaveKeys saveKeys,
 			int requiredReputation,
 			float dueDayBaseSpeed,
@@ -236,9 +445,9 @@ namespace PostalExpansion
 			this.fixedGoldReward = fixedGoldReward;
 			this.getMissionName = getMissionName;
 
-			definitionsById = new Dictionary<string, TDefinition>(
+			definitionsById = new Dictionary<string, LetterMissionDefinition>(
 				StringComparer.Ordinal);
-			foreach (TDefinition definition in definitions)
+			foreach (LetterMissionDefinition definition in definitions)
 			{
 				definitionsById.Add(definition.Id, definition);
 			}
@@ -252,7 +461,7 @@ namespace PostalExpansion
 			}
 
 			EnsureDailyOffers();
-			foreach (TDefinition definition in definitions)
+			foreach (LetterMissionDefinition definition in definitions)
 			{
 				if (!dailyOffers.TryGetValue(definition.Id, out Mission offer) ||
 					offer == null ||
@@ -273,7 +482,7 @@ namespace PostalExpansion
 		{
 			EnsureDailyOffers();
 			var lines = new List<string>();
-			foreach (TDefinition definition in definitions)
+			foreach (LetterMissionDefinition definition in definitions)
 			{
 				string status;
 				if (TryGetActiveMission(definition.Id, out Mission activeMission))
@@ -308,7 +517,7 @@ namespace PostalExpansion
 
 		internal bool TryGetDefinition(
 			Mission mission,
-			out TDefinition definition)
+			out LetterMissionDefinition definition)
 		{
 			if (mission != null &&
 				missionData.TryGetValue(mission, out MissionData data))
@@ -323,7 +532,7 @@ namespace PostalExpansion
 
 		internal void MissionAccepted(Mission mission)
 		{
-			if (!TryGetDefinition(mission, out TDefinition definition) ||
+			if (!TryGetDefinition(mission, out LetterMissionDefinition definition) ||
 				mission.missionIndex < 0 ||
 				PlayerMissions.missions == null ||
 				mission.missionIndex >= PlayerMissions.missions.Length ||
@@ -337,7 +546,7 @@ namespace PostalExpansion
 
 		internal void MissionDelivered(Mission mission)
 		{
-			if (TryGetDefinition(mission, out TDefinition definition))
+			if (TryGetDefinition(mission, out LetterMissionDefinition definition))
 			{
 				claimedOffers.Add(GetClaimKey(GameState.day, definition.Id));
 			}
@@ -356,7 +565,7 @@ namespace PostalExpansion
 				for (int i = 0; i < PlayerMissions.missions.Length; i++)
 				{
 					Mission mission = PlayerMissions.missions[i];
-					if (!TryGetDefinition(mission, out TDefinition definition) ||
+					if (!TryGetDefinition(mission, out LetterMissionDefinition definition) ||
 						mission.originPort == null ||
 						mission.destinationPort == null)
 					{
@@ -453,7 +662,7 @@ namespace PostalExpansion
 					!int.TryParse(fields[2], out int destinationIndex) ||
 					slot < 0 ||
 					slot >= PlayerMissions.missions.Length ||
-					!definitionsById.TryGetValue(fields[3], out TDefinition definition))
+					!definitionsById.TryGetValue(fields[3], out LetterMissionDefinition definition))
 				{
 					continue;
 				}
@@ -490,7 +699,7 @@ namespace PostalExpansion
 			dailyOfferDay = GameState.day;
 			PruneClaimsForCurrentDay();
 
-			foreach (TDefinition definition in definitions)
+			foreach (LetterMissionDefinition definition in definitions)
 			{
 				if (IsClaimed(definition.Id) || HasActiveMission(definition.Id))
 				{
@@ -544,7 +753,7 @@ namespace PostalExpansion
 		private Mission CreateMission(
 			Port origin,
 			Port destination,
-			TDefinition definition)
+			LetterMissionDefinition definition)
 		{
 			Good letterGood = Letter.Prefab.GetComponent<Good>();
 			float missionDistance = LetterMissionRoute.GetMissionDistance(
@@ -553,6 +762,7 @@ namespace PostalExpansion
 				definition);
 			int dueDay = definition.UseDeliveryLocationForRoute
 				? MailDueDateCalculator.CalculateFromMissionDistance(
+					origin,
 					missionDistance,
 					letterGood,
 					dueDayBaseSpeed)
@@ -581,7 +791,7 @@ namespace PostalExpansion
 			return mission;
 		}
 
-		private void Attach(Mission mission, TDefinition definition)
+		private void Attach(Mission mission, LetterMissionDefinition definition)
 		{
 			if (mission == null ||
 				definition == null ||
@@ -597,7 +807,7 @@ namespace PostalExpansion
 			mission.missionName = getMissionName(mission.destinationPort);
 		}
 
-		private void ApplyDeliveryRoute(Mission mission, TDefinition definition)
+		private void ApplyDeliveryRoute(Mission mission, LetterMissionDefinition definition)
 		{
 			if (!definition.UseDeliveryLocationForRoute)
 			{
@@ -617,10 +827,12 @@ namespace PostalExpansion
 			{
 				Good letterGood = mission.goodPrefab.GetComponent<Good>();
 				int oldDueDay = MailDueDateCalculator.CalculateFromMissionDistance(
+					mission.originPort,
 					portDistance,
 					letterGood,
 					dueDayBaseSpeed);
 				int newDueDay = MailDueDateCalculator.CalculateFromMissionDistance(
+					mission.originPort,
 					routeDistance,
 					letterGood,
 					dueDayBaseSpeed);
@@ -647,7 +859,7 @@ namespace PostalExpansion
 
 			foreach (Mission mission in PlayerMissions.missions)
 			{
-				if (TryGetDefinition(mission, out TDefinition definition) &&
+				if (TryGetDefinition(mission, out LetterMissionDefinition definition) &&
 					string.Equals(definition.Id, missionId, StringComparison.Ordinal))
 				{
 					activeMission = mission;
@@ -672,7 +884,7 @@ namespace PostalExpansion
 					: null;
 		}
 
-		private void ValidatePortName(TDefinition definition, Port destination)
+		private void ValidatePortName(LetterMissionDefinition definition, Port destination)
 		{
 			if (!string.Equals(
 					definition.DestinationPortName,
@@ -723,12 +935,12 @@ namespace PostalExpansion
 
 		private sealed class MissionData
 		{
-			internal MissionData(TDefinition definition)
+			internal MissionData(LetterMissionDefinition definition)
 			{
 				Definition = definition;
 			}
 
-			internal TDefinition Definition { get; }
+			internal LetterMissionDefinition Definition { get; }
 		}
 	}
 
@@ -753,11 +965,6 @@ namespace PostalExpansion
 
 	internal readonly struct LetterDeliveryWindow
 	{
-		internal static readonly LetterDeliveryWindow Day =
-			new LetterDeliveryWindow(7f, 18f, "07-18");
-		internal static readonly LetterDeliveryWindow Night =
-			new LetterDeliveryWindow(19f, 5f, "19 - 05");
-
 		internal LetterDeliveryWindow(
 			float startHour,
 			float endHour,
@@ -2181,10 +2388,10 @@ namespace PostalExpansion
 				"PostalExpansion.RegisteredLetter.Active.v1",
 				"PostalExpansion.RegisteredLetter.Claimed.v1");
 
-		private static readonly LetterMissionSet<RegisteredLetterMissionDefinition>
-			Missions = new LetterMissionSet<RegisteredLetterMissionDefinition>(
+		private static readonly LetterMissionSet
+			Missions = new LetterMissionSet(
 				"Registered Letter",
-				RegisteredLetterMissionRegistry.All,
+				LetterMissionDefinitions.Registered,
 				SaveKeys,
 				RequiredReputation,
 				DueDayBaseSpeed,
@@ -2204,7 +2411,7 @@ namespace PostalExpansion
 
 		internal static bool TryGetDefinition(
 			Mission mission,
-			out RegisteredLetterMissionDefinition definition)
+			out LetterMissionDefinition definition)
 		{
 			return Missions.TryGetDefinition(mission, out definition);
 		}
@@ -2233,77 +2440,6 @@ namespace PostalExpansion
 		{
 			Missions.ResetRuntimeState();
 		}
-	}
-
-	internal abstract class RegisteredLetterMissionDefinition
-		: LetterMissionDefinition
-	{
-		protected RegisteredLetterMissionDefinition(
-			string id,
-			string destinationPortName,
-			int destinationPortIndex,
-			Vector3 localPosition,
-			Vector3 localEulerAngles,
-			Vector3 triggerSize,
-			LetterDeliveryWindow deliveryWindow,
-			int[] spawnPortIndices,
-			string locationDescription)
-			: base(
-				id,
-				destinationPortName,
-				destinationPortIndex,
-				localPosition,
-				localEulerAngles,
-				triggerSize,
-				deliveryWindow,
-				spawnPortIndices,
-				locationDescription)
-		{
-		}
-	}
-
-	internal static class RegisteredLetterMissionRegistry
-	{
-		private static readonly LetterMissionRegistry<RegisteredLetterMissionDefinition>
-			Registry = new LetterMissionRegistry<RegisteredLetterMissionDefinition>(
-				"Registered Letter",
-				GoldRockCityPalaceGateMission.Instance,
-				GoldRockCityPalaceFishVendorMission.Instance,
-				NeverdinTempleMission.Instance,
-				AlbacoreTownCreepyGuyMission.Instance,
-				AlchemistsIslandApprenticeMission.Instance,
-				AlAnkhAcademyKeyKeeperMission.Instance,
-				DragonCliffsBrownTobaccoVendorMission.Instance,
-				DragonCliffsTeaMerchantHouseMission.Instance,
-				DragonCliffsChimesHutMission.Instance,
-				SanctuaryMainBuildingMission.Instance,
-				CrabBeachHouseMission.Instance,
-				SageHillsWestTobaccoFarmerMission.Instance,
-				FortAestrinUpperTownGateMission.Instance,
-				FortAestrinWesternmostPierHouseMission.Instance,
-				SunspireSpyglassMakerMission.Instance,
-				HappyBayLocalPrinceMission.Instance,
-				OasisLighthouseMission.Instance,
-				SirenSongEmptyHouseMission.Instance,
-				SerpentIsleWesternmostHouseMission.Instance,
-				MountMaleficWheatManorMission.Instance,
-				ChronosChurchHouseMission.Instance,
-				FireFishTownTempleHouseMission.Instance,
-				SennaAlchemistMission.Instance,
-				SennaBlueTobaccoVendorMission.Instance,
-				OnnaHoneyShamanMission.Instance,
-				FireflyGrottoChurchMission.Instance,
-				AestraAbbeyMainAbbeyMission.Instance,
-				AestraAbbeyGraveRobberTableMission.Instance,
-				FeyValleyWaterfallManorVendorMission.Instance,
-				TurtleIslandSunShamanMission.Instance,
-				OldAnkhTownCoffeeFarmerMission.Instance,
-				MirageMountainMonasteryMission.Instance,
-				FireFishTownPainterMission.Instance,
-				KiciaBayWesternmostHouseMission.Instance);
-
-		internal static IReadOnlyList<RegisteredLetterMissionDefinition> All =>
-			Registry.All;
 	}
 
 	[HarmonyPatch(typeof(PortDude), "OnTriggerEnter")]
@@ -2408,10 +2544,10 @@ namespace PostalExpansion
 				"PostalExpansion.RegisteredLetter.Active.v1",
 				"PostalExpansion.RegisteredLetter.Claimed.v1");
 
-		private static readonly LetterMissionSet<AnonymousLetterMissionDefinition>
-			Missions = new LetterMissionSet<AnonymousLetterMissionDefinition>(
+		private static readonly LetterMissionSet
+			Missions = new LetterMissionSet(
 				"Anonymous Letter",
-				AnonymousLetterMissionRegistry.All,
+				LetterMissionDefinitions.Anonymous,
 				SaveKeys,
 				RequiredReputation,
 				DueDayBaseSpeed,
@@ -2440,7 +2576,7 @@ namespace PostalExpansion
 
 		internal static bool TryGetDefinition(
 			Mission mission,
-			out AnonymousLetterMissionDefinition definition)
+			out LetterMissionDefinition definition)
 		{
 			return Missions.TryGetDefinition(mission, out definition);
 		}
@@ -2469,60 +2605,6 @@ namespace PostalExpansion
 		{
 			Missions.ResetRuntimeState();
 		}
-	}
-
-	internal abstract class AnonymousLetterMissionDefinition
-		: LetterMissionDefinition
-	{
-		protected AnonymousLetterMissionDefinition(
-			string id,
-			string destinationPortName,
-			int destinationPortIndex,
-			Vector3 localPosition,
-			Vector3 localEulerAngles,
-			Vector3 triggerSize,
-			float distanceToOffice,
-			LetterDeliveryWindow deliveryWindow,
-			int[] spawnPortIndices,
-			string locationDescription)
-			: base(
-				id,
-				destinationPortName,
-				destinationPortIndex,
-				localPosition,
-				localEulerAngles,
-				triggerSize,
-				deliveryWindow,
-				spawnPortIndices,
-				locationDescription)
-		{
-			DistanceToOffice = distanceToOffice;
-		}
-
-		internal sealed override float DistanceToOffice { get; }
-		internal sealed override bool HangsUnderPort => true;
-		internal sealed override bool UseDeliveryLocationForRoute => true;
-		internal sealed override bool ShowDeliveryCoordinates => true;
-		internal sealed override bool HideDestination => true;
-	}
-
-	internal static class AnonymousLetterMissionRegistry
-	{
-		private static readonly LetterMissionRegistry<AnonymousLetterMissionDefinition>
-			Registry = new LetterMissionRegistry<AnonymousLetterMissionDefinition>(
-				"Anonymous Letter",
-				OasisPirateHideoutMission.Instance,
-				HappyBayUnnamedGraveMission.Instance,
-				EastwindLighthouseMission.Instance,
-				SaffronIslandTraderMission.Instance,
-				AlNilemLionsFangObeliskMission.Instance,
-				OldAnkhTownClearMindMission.Instance,
-				AestraAbbeyOracleBenchMission.Instance,
-				TurtleIslandPonderingPeakMission.Instance,
-				DeadCoveNamelessRockMission.Instance);
-
-		internal static IReadOnlyList<AnonymousLetterMissionDefinition> All =>
-			Registry.All;
 	}
 
 	[HarmonyPatch(typeof(ShipItem), nameof(ShipItem.UpdateLookText))]
@@ -2554,2120 +2636,6 @@ namespace PostalExpansion
 
 			__instance.lookText = "due: " + mission.GetDueText();
 			return false;
-		}
-	}
-
-	internal sealed class AestraAbbeyGraveRobberTableMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly AestraAbbeyGraveRobberTableMission Instance = new();
-
-		private AestraAbbeyGraveRobberTableMission()
-			: base(
-				"aestra_abbey_grave_robber_table",
-				"Aestra Abbey",
-				SailwindPortIndex.AestraAbbey,
-				new Vector3(232.158f, -0.924f, 194.327f),
-				new Vector3(0f, 136.291f, 0f),
-				new Vector3(2f, 2f, 2f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.SirenSong,
-					SailwindPortIndex.Oasis
-				},
-				"Table of grave robber")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.SirenSong:
-				case SailwindPortIndex.Oasis:
-					return "(You put the letter under the table)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AestraAbbeyMainAbbeyMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly AestraAbbeyMainAbbeyMission Instance = new();
-
-		private AestraAbbeyMainAbbeyMission()
-			: base(
-				"aestra_abbey_main_abbey",
-				"Aestra Abbey",
-				SailwindPortIndex.AestraAbbey,
-				new Vector3(-117.400f, 56.962f, -81.718f),
-				new Vector3(0f, 220.653f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.Sanctuary
-				},
-				"Abbey")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FireflyGrotto:
-					return "Castigo corpus meum.";
-
-				case SailwindPortIndex.Chronos:
-					return "A solis ortus cardine.";
-
-				case SailwindPortIndex.Sanctuary:
-					return "Pacem in terries.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AestraAbbeyOracleBenchMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly AestraAbbeyOracleBenchMission Instance = new();
-
-		private AestraAbbeyOracleBenchMission()
-			: base(
-				"aestra_abbey_oracle_bench",
-				"Aestra Abbey",
-				SailwindPortIndex.AestraAbbey,
-				new Vector3(-129.328f, -1.928f, 1355.791f),
-				new Vector3(0f, 257.793f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				1362.3f,
-				new LetterDeliveryWindow(19f, 7f, "19-07"),
-				new[]
-				{
-					SailwindPortIndex.Onna,
-					SailwindPortIndex.TurtleIsland,
-					SailwindPortIndex.FeyValley
-				},
-				"Oracle bench")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Onna:
-					return "(Letter open by itself once you approach one of the shrooms, showing totemic pattern before flying away. Closest shroom is gone)";
-
-				case SailwindPortIndex.TurtleIsland:
-					return "(The letter tries to let out the light but it got put out by shrooms quickly.)";
-
-				case SailwindPortIndex.FeyValley:
-					return "(You place the letter on bench. You heard a pleasent chime.)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AlAnkhAcademyKeyKeeperMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly AlAnkhAcademyKeyKeeperMission Instance = new();
-
-		private AlAnkhAcademyKeyKeeperMission()
-			: base(
-				"al_ankh_academy_key_keeper",
-				"Al'Ankh Academy",
-				SailwindPortIndex.AlAnkhAcademy,
-				new Vector3(-0.173f, 0.833f, 1.175f),
-				new Vector3(0f, 170.709f, 0f),
-				new Vector3(2f, 2f, 2f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.Sunspire,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.Sanctuary,
-					SailwindPortIndex.Senna,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.FireFishTown,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.Chronos
-				},
-				"Key Keeper")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.FireFishTown:
-				case SailwindPortIndex.FortAestrin:
-					return "Endless applications... I need a day off.";
-
-				case SailwindPortIndex.MirageMountain:
-					return "Oh! Ibn Doraid will be interested in this!";
-
-				case SailwindPortIndex.Sunspire:
-					return "These glasses cost a big fortune for sure.";
-
-				case SailwindPortIndex.Sanctuary:
-				case SailwindPortIndex.Senna:
-					return "These ideas are... interesting.";
-
-				case SailwindPortIndex.Chronos:
-					return "(Whistles) Your journey must have been eventful.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AlbacoreTownCreepyGuyMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly AlbacoreTownCreepyGuyMission Instance = new();
-
-		private AlbacoreTownCreepyGuyMission()
-			: base(
-				"albacore_town_creepy_guy",
-				"Albacore Town",
-				SailwindPortIndex.AlbacoreTown,
-				new Vector3(40.721f, 3.318f, -50.810f),
-				new Vector3(0f, 55.492f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.Senna
-				},
-				"Creepy guy")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.NewPort:
-					return "Were you seen? You'd better not.";
-
-				case SailwindPortIndex.Senna:
-					return "This makes me homesick... but I need to know where the fishing ground is.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AlchemistsIslandApprenticeMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly AlchemistsIslandApprenticeMission Instance = new();
-
-		private AlchemistsIslandApprenticeMission()
-			: base(
-				"alchemists_island_apprentice",
-				"Alchemist's Island",
-				SailwindPortIndex.AlchemistsIsland,
-				new Vector3(-0.235f, 0.336f, 14.538f),
-				new Vector3(0f, 35.018f, 0f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.Sanctuary,
-					SailwindPortIndex.Senna,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.Eastwind,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.Chronos
-				},
-				"Alchemist's apprentice")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.MirageMountain:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.KiciaBay:
-					return "I will inform my mentor about this. Thank you.";
-
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "This again... When will they stop trying?";
-
-				case SailwindPortIndex.Sanctuary:
-				case SailwindPortIndex.Senna:
-					return "That's... a brilliant idea! I need to tell my mentor now!";
-
-				case SailwindPortIndex.Eastwind:
-				case SailwindPortIndex.FireflyGrotto:
-					return "Your God cannot help the exhausted miners? Heh.";
-
-				case SailwindPortIndex.Chronos:
-					return "...Really?";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class AlNilemLionsFangObeliskMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly AlNilemLionsFangObeliskMission Instance = new();
-
-		private AlNilemLionsFangObeliskMission()
-			: base(
-				"al_nilem_lions_fang_obelisk",
-				"Al'Nilem",
-				SailwindPortIndex.AlNilem,
-				new Vector3(807.097f, 4.672f, 1451.161f),
-				new Vector3(0f, 318.985f, 0f),
-				new Vector3(5f, 5f, 5f),
-				1659.3f,
-				new LetterDeliveryWindow(11f, 13f, "11-13"),
-				new[]
-				{
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.OldAnkhTown,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.TurtleIsland,
-					SailwindPortIndex.Onna,
-					SailwindPortIndex.FireflyGrotto
-				},
-				"Isle of Clear Mind Obelisk")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.OldAnkhTown:
-				case SailwindPortIndex.MirageMountain:
-					return "(Letter burns away after you place it on ground, you feel hotter)";
-
-				case SailwindPortIndex.TurtleIsland:
-					return "(Letter open by itself once you approach the obelisk, showing totemic pattern before flying away)";
-
-				case SailwindPortIndex.Onna:
-				case SailwindPortIndex.FireflyGrotto:
-					return "(Letter got eject away before you can approach, falls into the seas)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class ChronosChurchHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly ChronosChurchHouseMission Instance = new();
-
-		private ChronosChurchHouseMission()
-			: base(
-				"chronos_church_house",
-				"Chronos",
-				SailwindPortIndex.Chronos,
-				new Vector3(-19.175f, 31.109f, -62.909f),
-				new Vector3(0f, 17.783f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.DragonCliffs
-				},
-				"Church house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AestraAbbey:
-				case SailwindPortIndex.FireflyGrotto:
-					return "There is little common ground after the schism.";
-
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "We appreciate the knowledge seeking.";
-
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.DragonCliffs:
-					return "The Church is under maintenance thus not open for visiting.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class CrabBeachHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly CrabBeachHouseMission Instance = new();
-
-		private CrabBeachHouseMission()
-			: base(
-				"crab_beach_house",
-				"Crab Beach",
-				SailwindPortIndex.CrabBeach,
-				new Vector3(-100.447f, 4.350f, 30.655f),
-				new Vector3(0f, 188.793f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.Chronos
-				},
-				"House at beach")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.KiciaBay:
-					return "I SAID I DON'T BUILD SHIPS ANYMORE! GO AWAY!";
-
-				case SailwindPortIndex.Chronos:
-					return "...Where?";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class DeadCoveNamelessRockMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly DeadCoveNamelessRockMission Instance = new();
-
-		private DeadCoveNamelessRockMission()
-			: base(
-				"dead_cove_nameless_rock",
-				"Dead Cove",
-				SailwindPortIndex.DeadCove,
-				new Vector3(-852.584f, 2.539f, -826.316f),
-				new Vector3(0f, 26.327f, 0f),
-				new Vector3(8f, 8f, 8f),
-				1195.2f,
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.AlNilem,
-					SailwindPortIndex.Eastwind,
-					SailwindPortIndex.CrabBeach
-				},
-				"Nameless rock southren tip")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AlNilem:
-				case SailwindPortIndex.Eastwind:
-				case SailwindPortIndex.CrabBeach:
-					return "(There is no remarkable landmark so you just throw the letter on the rock randomly. You have no idea what you are doing.)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class DragonCliffsBrownTobaccoVendorMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly DragonCliffsBrownTobaccoVendorMission Instance = new();
-
-		private DragonCliffsBrownTobaccoVendorMission()
-			: base(
-				"dragon_cliffs_brown_tobacco_vendor",
-				"Dragon Cliffs",
-				SailwindPortIndex.DragonCliffs,
-				new Vector3(47.025f, 1.993f, -11.703f),
-				new Vector3(0f, 106.371f, 0f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.FireflyGrotto
-				},
-				"Brown Tobacco Vendor")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.FireflyGrotto:
-					return "(Sigh) How much longer do I need to stay here...?";
-
-				case SailwindPortIndex.GoldRockCity:
-					return "Hmm...";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class DragonCliffsChimesHutMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly DragonCliffsChimesHutMission Instance = new();
-
-		private DragonCliffsChimesHutMission()
-			: base(
-				"dragon_cliffs_small_hut_beside_chimes",
-				"Dragon Cliffs",
-				SailwindPortIndex.DragonCliffs,
-				new Vector3(-45.037f, 0.070f, -119.983f),
-				new Vector3(0f, 148.902f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.SageHills,
-					SailwindPortIndex.TurtleIsland,
-					SailwindPortIndex.Onna,
-					SailwindPortIndex.Sunspire,
-					SailwindPortIndex.AlNilem,
-					SailwindPortIndex.Senna,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.Sanctuary,
-					SailwindPortIndex.Chronos
-				},
-				"Small hut beside chimes")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.SageHills:
-				case SailwindPortIndex.TurtleIsland:
-				case SailwindPortIndex.Onna:
-				case SailwindPortIndex.Sunspire:
-				case SailwindPortIndex.AlNilem:
-				case SailwindPortIndex.Senna:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.FireflyGrotto:
-				case SailwindPortIndex.Sanctuary:
-					return "(Gasp) It finally arrived! Thanks!";
-
-				case SailwindPortIndex.Chronos:
-					return "What took you so long?";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class DragonCliffsTeaMerchantHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly DragonCliffsTeaMerchantHouseMission Instance = new();
-
-		private DragonCliffsTeaMerchantHouseMission()
-			: base(
-				"dragon_cliffs_house_behind_tea_merchant",
-				"Dragon Cliffs",
-				SailwindPortIndex.DragonCliffs,
-				new Vector3(-6.196f, 2.711f, -52.022f),
-				new Vector3(0f, 101.025f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.SirenSong,
-					SailwindPortIndex.GoldRockCity
-				},
-				"House behind tea merchant")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Oasis:
-					return VanillaQuestState.IsHideoutQuestComplete()
-						? "New order, matey?"
-						: "Thank you.";
-
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.SirenSong:
-				case SailwindPortIndex.GoldRockCity:
-					return VanillaQuestState.IsHideoutQuestComplete()
-						? "Which scurvy dog brings ye 'ere?"
-						: "...You can leave now.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class EastwindLighthouseMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly EastwindLighthouseMission Instance = new();
-
-		private EastwindLighthouseMission()
-			: base(
-				"eastwind_lighthouse",
-				"Eastwind",
-				SailwindPortIndex.Eastwind,
-				new Vector3(3070.795f, 8.574f, -4694.155f),
-				new Vector3(0f, 266.217f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				5610.9f,
-				new LetterDeliveryWindow(22f, 2f, "22-02"),
-				new[]
-				{
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.Sanctuary,
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.FireFishTown,
-					SailwindPortIndex.Oasis
-				},
-				"Light house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Oasis:
-					return "Aye matey, Me belong 'ere now.";
-
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.Sanctuary:
-				case SailwindPortIndex.AestraAbbey:
-				case SailwindPortIndex.Chronos:
-				case SailwindPortIndex.FireFishTown:
-					return "YER GODS 'AVE NO POWER 'ERE LANDLUBBER!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class FeyValleyWaterfallManorVendorMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FeyValleyWaterfallManorVendorMission Instance = new();
-
-		private FeyValleyWaterfallManorVendorMission()
-			: base(
-				"fey_valley_waterfall_manor_vendor",
-				"Fey Valley",
-				SailwindPortIndex.FeyValley,
-				new Vector3(-126.239f, 51.409f, 42.779f),
-				new Vector3(0f, 300.007f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.AestraAbbey
-				},
-				"Waterfall manor vendor")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AestraAbbey:
-					return "Gods be praised! This year should be a good harvest year!";
-
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.NewPort:
-					return "We're supposed to bring their fruit back, not the other way around!";
-
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.DragonCliffs:
-					return "I will let the Abbot know about the orders.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class FireFishTownPainterMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FireFishTownPainterMission Instance = new();
-
-		private FireFishTownPainterMission()
-			: base(
-				"fire_fish_town_painter",
-				"Fire Fish Town",
-				SailwindPortIndex.FireFishTown,
-				new Vector3(7.186f, 3.075f, 216.135f),
-				new Vector3(0f, 190.815f, 0f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.HappyBay
-				},
-				"Painter")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.GoldRockCity:
-					return "Always happy to hear from fellow painters!";
-
-				case SailwindPortIndex.DragonCliffs:
-					return "Ugh! I escape there for a reason!";
-
-				case SailwindPortIndex.HappyBay:
-					return "Daddy...";
-
-				case SailwindPortIndex.Chronos:
-					return "I would like to visit there one day!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class FireFishTownTempleHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FireFishTownTempleHouseMission Instance = new();
-
-		private FireFishTownTempleHouseMission()
-			: base(
-				"fire_fish_town_temple_house",
-				"Fire Fish Town",
-				SailwindPortIndex.FireFishTown,
-				new Vector3(-5.519f, 7.688f, 82.870f),
-				new Vector3(0f, 35.728f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.Sanctuary
-				},
-				"Temple house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			return GetOriginPortIndex(mission) == SailwindPortIndex.Sanctuary
-				? "All is well."
-				: UnexpectedOrigin(mission);
-		}
-	}
-
-	internal sealed class FireflyGrottoChurchMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FireflyGrottoChurchMission Instance = new();
-
-		private FireflyGrottoChurchMission()
-			: base(
-				"firefly_grotto_church",
-				"Firefly Grotto",
-				SailwindPortIndex.FireflyGrotto,
-				new Vector3(128.273f, 5.458f, 37.452f),
-				new Vector3(0f, 107.820f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.DragonCliffs
-				},
-				"Chruch")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AestraAbbey:
-					return "Ora et Labora.";
-
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.DragonCliffs:
-					return "We must continued our missionary work.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class FortAestrinUpperTownGateMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FortAestrinUpperTownGateMission Instance = new();
-
-		private FortAestrinUpperTownGateMission()
-			: base(
-				"fort_aestrin_upper_town_gate",
-				"Fort Aestrin",
-				SailwindPortIndex.FortAestrin,
-				new Vector3(112.355f, 35.876f, -61.713f),
-				new Vector3(359.526f, 116.915f, 359.692f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.Eastwind,
-					SailwindPortIndex.Chronos
-				},
-				"Upper Town Gate")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.Eastwind:
-					return "Your job here is done, courier. Now move along.";
-
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.HappyBay:
-					return "I wonder when we'll get the next shipment of that colorful tobacco.";
-
-				case SailwindPortIndex.AestraAbbey:
-				case SailwindPortIndex.FireflyGrotto:
-					return "God be praised!";
-
-				case SailwindPortIndex.Chronos:
-					return "You've come a long way, my friend!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class FortAestrinWesternmostPierHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly FortAestrinWesternmostPierHouseMission Instance = new();
-
-		private FortAestrinWesternmostPierHouseMission()
-			: base(
-				"fort_aestrin_westernmost_house_at_pier",
-				"Fort Aestrin",
-				SailwindPortIndex.FortAestrin,
-				new Vector3(-144.465f, -1.242f, -99.124f),
-				new Vector3(359.794f, 152.539f, 359.474f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.OldAnkhTown
-				},
-				"Westernmost house on the pier")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.MirageMountain:
-				case SailwindPortIndex.OldAnkhTown:
-					return "Sabbih Ash-shams!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class GoldRockCityPalaceFishVendorMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly GoldRockCityPalaceFishVendorMission Instance = new();
-
-		private GoldRockCityPalaceFishVendorMission()
-			: base(
-				"gold_rock_city_palace_fish_vendor",
-				"Gold Rock City",
-				SailwindPortIndex.GoldRockCity,
-				new Vector3(-130.644f, 2.269f, 70.875f),
-				new Vector3(0f, 226.858f, 0f),
-				new Vector3(2f, 2f, 2f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.AlbacoreTown,
-					SailwindPortIndex.FireFishTown,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.Oasis
-				},
-				"Fish vendor at palace")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AlbacoreTown:
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.FireFishTown:
-					return "People love exotic fish!";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.HappyBay:
-					return "Eels... not sure about that.";
-
-				case SailwindPortIndex.Oasis:
-					return VanillaQuestState.IsHideoutQuestComplete()
-						? "Our mutual friend has come up with some new stuff, eh?"
-						: "I will need a fast boat for this delivery.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class GoldRockCityPalaceGateMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly GoldRockCityPalaceGateMission Instance = new();
-
-		private GoldRockCityPalaceGateMission()
-			: base(
-				"gold_rock_city_palace_gate",
-				"Gold Rock City",
-				SailwindPortIndex.GoldRockCity,
-				new Vector3(-94.099f, 7.512f, -36.680f),
-				new Vector3(0f, 261.509f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.Chronos
-				},
-				"Palace Gate")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			return "Letter Received. Leave.";
-		}
-	}
-
-	internal sealed class HappyBayLocalPrinceMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly HappyBayLocalPrinceMission Instance = new();
-
-		private HappyBayLocalPrinceMission()
-			: base(
-				"happy_bay_local_prince",
-				"Happy Bay",
-				SailwindPortIndex.HappyBay,
-				new Vector3(102.092f, 17.839f, -23.281f),
-				new Vector3(0f, 81.201f, 0f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.Oasis
-				},
-				"Local Prince")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.NewPort:
-					return "More demands...";
-
-				case SailwindPortIndex.AestraAbbey:
-				case SailwindPortIndex.FireflyGrotto:
-				case SailwindPortIndex.Neverdin:
-					return "Take your god or whatever somewhere else.";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.KiciaBay:
-					return "These merchants only care about gold.";
-
-				case SailwindPortIndex.GoldRockCity:
-					return "A surprise, but a welcome one.";
-
-				case SailwindPortIndex.Chronos:
-					return "At least they stay away from this.";
-
-				case SailwindPortIndex.Oasis:
-					return VanillaQuestState.IsHideoutQuestComplete()
-						? "Nice doing business with you."
-						: "You're going to have a hard time on the return trip.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class HappyBayUnnamedGraveMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly HappyBayUnnamedGraveMission Instance = new();
-
-		private HappyBayUnnamedGraveMission()
-			: base(
-				"happy_bay_unnamed_grave",
-				"Happy Bay",
-				SailwindPortIndex.HappyBay,
-				new Vector3(-6791.194f, 55.928f, -5663.258f),
-				new Vector3(0f, 355.344f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				8844.2f,
-				new LetterDeliveryWindow(5f, 7f, "05-07"),
-				new[]
-				{
-					SailwindPortIndex.Neverdin
-				},
-				"Unnamed grave")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			return GetOriginPortIndex(mission) == SailwindPortIndex.Neverdin
-				? "(You place the letter on the grave. It fades into light when sun raise up)"
-				: UnexpectedOrigin(mission);
-		}
-	}
-
-	internal sealed class KiciaBayWesternmostHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly KiciaBayWesternmostHouseMission Instance = new();
-
-		private KiciaBayWesternmostHouseMission()
-			: base(
-				"kicia_bay_westernmost_house",
-				"Kicia Bay",
-				SailwindPortIndex.KiciaBay,
-				new Vector3(204.082f, 3.362f, -107.532f),
-				new Vector3(0f, 74.864f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.SirenSong,
-					SailwindPortIndex.HappyBay
-				},
-				"Western most house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			int originPortIndex = GetOriginPortIndex(mission);
-			if (!VanillaQuestState.IsHideoutQuestComplete())
-			{
-				switch (originPortIndex)
-				{
-					case SailwindPortIndex.Oasis:
-					case SailwindPortIndex.GoldRockCity:
-						return "I wish for a dryer air...";
-
-					case SailwindPortIndex.DragonCliffs:
-					case SailwindPortIndex.SirenSong:
-					case SailwindPortIndex.HappyBay:
-						return "Oranges...Always oranges...";
-
-					default:
-						return UnexpectedOrigin(mission);
-				}
-			}
-
-			switch (originPortIndex)
-			{
-				case SailwindPortIndex.Oasis:
-					return "Aye...more work! Ye should be shipwreck in the fog!";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.SirenSong:
-				case SailwindPortIndex.HappyBay:
-					return "They just want me blue tobacco, feck off!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class MirageMountainMonasteryMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly MirageMountainMonasteryMission Instance = new();
-
-		private MirageMountainMonasteryMission()
-			: base(
-				"mirage_mountain_monastery",
-				"Mirage Mountain",
-				SailwindPortIndex.MirageMountain,
-				new Vector3(36.812f, 3.241f, -3.945f),
-				new Vector3(0f, 175.062f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.Onna
-				},
-				"monastary")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "Sabbih Ash-shams!";
-
-				case SailwindPortIndex.GoldRockCity:
-					return "We appreciate Sultan's relief effort.";
-
-				case SailwindPortIndex.Onna:
-					return "We place faith in our Academy scholars, instead of this .... primitive practice.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class MountMaleficWheatManorMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly MountMaleficWheatManorMission Instance = new();
-
-		private MountMaleficWheatManorMission()
-			: base(
-				"mount_malefic_wheat_manor",
-				"Mount Malefic",
-				SailwindPortIndex.MountMalefic,
-				new Vector3(-105.357f, 0.931f, 172.698f),
-				new Vector3(0f, 201.481f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.Eastwind,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.KiciaBay
-				},
-				"Wheat manor")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.Eastwind:
-				case SailwindPortIndex.FireflyGrotto:
-					return "I'll arrange next shipment.";
-
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.NewPort:
-					return "I fully support the colonization effort!";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.KiciaBay:
-					return "You ever taste those rice noodles? It's like eating a whip!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class NeverdinTempleMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly NeverdinTempleMission Instance = new();
-
-		private NeverdinTempleMission()
-			: base(
-				"neverdin_temple",
-				"Neverdin",
-				SailwindPortIndex.Neverdin,
-				new Vector3(-11.756f, 3.429f, 148.984f),
-				new Vector3(0f, 4.207f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Sanctuary,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.KiciaBay
-				},
-				"Temple")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.DragonCliffs:
-					return "They need the guidance of the sun.";
-
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Oasis:
-					return "Sabbih Ash-shams!";
-
-				case SailwindPortIndex.MirageMountain:
-					return "The sun gives, and the sun takes away.";
-
-				case SailwindPortIndex.Sanctuary:
-					return "This interfaith dialogue is inspiring.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class OasisLighthouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly OasisLighthouseMission Instance = new();
-
-		private OasisLighthouseMission()
-			: base(
-				"oasis_lighthouse",
-				"Oasis",
-				SailwindPortIndex.Oasis,
-				new Vector3(284.163f, 5.081f, -96.620f),
-				new Vector3(0f, 149.388f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.MirageMountain,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.HappyBay
-				},
-				"Lighthouse")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.MirageMountain:
-					return "Always vigilant.";
-
-				case SailwindPortIndex.AlAnkhAcademy:
-				case SailwindPortIndex.KiciaBay:
-					return "We'll help with astrology research.";
-
-				case SailwindPortIndex.HappyBay:
-					return "...I will keep an eye out.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class OasisPirateHideoutMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly OasisPirateHideoutMission Instance = new();
-
-		private OasisPirateHideoutMission()
-			: base(
-				"oasis_pirate_hideout",
-				"Oasis",
-				SailwindPortIndex.Oasis,
-				new Vector3(-10609.600f, 146.177f, -6544.561f),
-				new Vector3(0f, 251.320f, 0f),
-				new Vector3(2f, 2f, 2f),
-				12463.9f,
-				new LetterDeliveryWindow(12f, 17f, "12-17"),
-				new[]
-				{
-					SailwindPortIndex.SirenSong,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.HappyBay
-				},
-				"Shitface on bench")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			int originPortIndex = GetOriginPortIndex(mission);
-			if (!VanillaQuestState.IsHideoutQuestComplete())
-			{
-				if (originPortIndex == SailwindPortIndex.Chronos)
-				{
-					return "Quite an old salt ain't ye? Ye should talk to Cap'n.";
-				}
-
-				switch (originPortIndex)
-				{
-					case SailwindPortIndex.SirenSong:
-					case SailwindPortIndex.DragonCliffs:
-					case SailwindPortIndex.KiciaBay:
-					case SailwindPortIndex.GoldRockCity:
-					case SailwindPortIndex.HappyBay:
-						return "If ye ain't afraid o' gettin' yer feet wet, talk to Cap'n.";
-
-					default:
-						return UnexpectedOrigin(mission);
-				}
-			}
-
-			switch (originPortIndex)
-			{
-				case SailwindPortIndex.SirenSong:
-					return "Cap'n should get a better 'ouse in Fort Aestrin...";
-
-				case SailwindPortIndex.DragonCliffs:
-					return "Them scallywag better not be squiffy on leaves this time...";
-
-				case SailwindPortIndex.KiciaBay:
-					return "Pegleg got shitty writing, an' now the letter be wet...";
-
-				case SailwindPortIndex.GoldRockCity:
-					return "Fishy landlubber better 'ave jolly target this time...";
-
-				case SailwindPortIndex.HappyBay:
-					return "Me freedom fighters now, Heh Heh.";
-
-				case SailwindPortIndex.Chronos:
-					return "WE NEED A BIGGER SHIP CAP'N!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class OldAnkhTownClearMindMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly OldAnkhTownClearMindMission Instance = new();
-
-		private OldAnkhTownClearMindMission()
-			: base(
-				"old_ankh_town_clear_mind_palms",
-				"Old Ankh Town",
-				SailwindPortIndex.OldAnkhTown,
-				new Vector3(-1377.220f, 8.869f, -195.353f),
-				new Vector3(0f, 139.835f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				1391.9f,
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.DeadCove,
-					SailwindPortIndex.Senna,
-					SailwindPortIndex.SageHills,
-					SailwindPortIndex.CrabBeach,
-					SailwindPortIndex.Eastwind
-				},
-				"Lion's Fang middle of 3 palm trees")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.DeadCove:
-				case SailwindPortIndex.Senna:
-				case SailwindPortIndex.SageHills:
-				case SailwindPortIndex.CrabBeach:
-				case SailwindPortIndex.Eastwind:
-					return "(You put the letter in bottle and bury it as request.)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class OldAnkhTownCoffeeFarmerMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly OldAnkhTownCoffeeFarmerMission Instance = new();
-
-		private OldAnkhTownCoffeeFarmerMission()
-			: base(
-				"old_ankh_town_coffee_farmer",
-				"Old Ankh Town",
-				SailwindPortIndex.OldAnkhTown,
-				new Vector3(-223.606f, 2.544f, 56.382f),
-				new Vector3(0f, 303.025f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.Eastwind
-				},
-				"Coffee farmer")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-					return "Glory to Sultan!";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.KiciaBay:
-					return "I'd love to get some tea in return.";
-
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.Eastwind:
-					return "Arabica beans are much better then Emerald's Robusta.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class OnnaHoneyShamanMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly OnnaHoneyShamanMission Instance = new();
-
-		private OnnaHoneyShamanMission()
-			: base(
-				"onna_honey_shaman",
-				"On'na",
-				SailwindPortIndex.Onna,
-				new Vector3(-7.320f, 1.007f, 0.395f),
-				new Vector3(0f, 99.218f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.TurtleIsland,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.FeyValley,
-					SailwindPortIndex.MountMalefic,
-					SailwindPortIndex.AlchemistsIsland,
-					SailwindPortIndex.SageHills,
-					SailwindPortIndex.OldAnkhTown
-				},
-				"Honey Shaman")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.TurtleIsland:
-					return "Ha! You think I'm stupid?";
-
-				case SailwindPortIndex.Chronos:
-					return "My honey knows no boundary.";
-
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.FeyValley:
-				case SailwindPortIndex.MountMalefic:
-				case SailwindPortIndex.AlchemistsIsland:
-				case SailwindPortIndex.SageHills:
-				case SailwindPortIndex.OldAnkhTown:
-					return "I should grow more flowers... maybe a little rain...";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SaffronIslandTraderMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly SaffronIslandTraderMission Instance = new();
-
-		private SaffronIslandTraderMission()
-			: base(
-				"saffron_island_trader",
-				"Saffron Island",
-				SailwindPortIndex.SaffronIsland,
-				new Vector3(0.015f, 0.750f, 0.586f),
-				new Vector3(0f, 177.864f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				3.5f,
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.DeadCove,
-					SailwindPortIndex.CrabBeach,
-					SailwindPortIndex.AlNilem
-				},
-				"Trader")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.DeadCove:
-				case SailwindPortIndex.CrabBeach:
-				case SailwindPortIndex.AlNilem:
-					return "Thank you, we haven't heard from our family for a while.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SageHillsWestTobaccoFarmerMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SageHillsWestTobaccoFarmerMission Instance = new();
-
-		private SageHillsWestTobaccoFarmerMission()
-			: base(
-				"sage_hills_west_tobacco_farmer",
-				"Sage Hills",
-				SailwindPortIndex.SageHills,
-				new Vector3(-165.170f, 41.067f, -82.020f),
-				new Vector3(0f, 212.161f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.SerpentIsle,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.NewPort
-				},
-				"Green tobacco farmer (West Hill)")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.SerpentIsle:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.Chronos:
-				case SailwindPortIndex.NewPort:
-					return "Best tobacco in the world!";
-
-				case SailwindPortIndex.KiciaBay:
-					return "Heh! Tired of the blue one?";
-
-				case SailwindPortIndex.DragonCliffs:
-					return "Bi dien ha? This cut is too much!";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SanctuaryMainBuildingMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SanctuaryMainBuildingMission Instance = new();
-
-		private SanctuaryMainBuildingMission()
-			: base(
-				"sanctuary_main_building",
-				"Sanctuary",
-				SailwindPortIndex.Sanctuary,
-				new Vector3(28.065f, 3.492f, -28.618f),
-				new Vector3(0f, 88.481f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.AlchemistsIsland,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.TurtleIsland,
-					SailwindPortIndex.SageHills,
-					SailwindPortIndex.Chronos
-				},
-				"Main Building")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.AlchemistsIsland:
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "(You hear one bell ring.)";
-
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.AestraAbbey:
-				case SailwindPortIndex.HappyBay:
-					return "(You hear two bells ring.)";
-
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.TurtleIsland:
-				case SailwindPortIndex.SageHills:
-					return "(You hear three bells ring.)";
-
-				case SailwindPortIndex.Chronos:
-					return "...Namo Amituofo.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SennaAlchemistMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SennaAlchemistMission Instance = new();
-
-		private SennaAlchemistMission()
-			: base(
-				"senna_alchemist",
-				"Sen'na",
-				SailwindPortIndex.Senna,
-				new Vector3(105.438f, 0.418f, -173.214f),
-				new Vector3(0f, 354.712f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.AlchemistsIsland
-				},
-				"Alchemist")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.FortAestrin:
-					return "Church force me out and they want me back? Not gonna happen!";
-
-				case SailwindPortIndex.AlchemistsIsland:
-					return "I wonder what they comes up with this time.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SennaBlueTobaccoVendorMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SennaBlueTobaccoVendorMission Instance = new();
-
-		private SennaBlueTobaccoVendorMission()
-			: base(
-				"senna_blue_tobacco_vendor",
-				"Sen'na",
-				SailwindPortIndex.Senna,
-				new Vector3(85.640f, -0.105f, -173.198f),
-				new Vector3(0f, 215.361f, 0f),
-				new Vector3(3f, 3f, 3f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.SerpentIsle
-				},
-				"Blue Tobacco vendor")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.DragonCliffs:
-					return "Those tobacco from sage hills is obviously inferior.";
-
-				case SailwindPortIndex.Chronos:
-					return "Hmm...this might need special preservation.";
-
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.SerpentIsle:
-					return "Blue Dream worth every dragons you spend on it.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SerpentIsleWesternmostHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SerpentIsleWesternmostHouseMission Instance = new();
-
-		private SerpentIsleWesternmostHouseMission()
-			: base(
-				"serpent_isle_westernmost_house",
-				"Serpent Isle",
-				SailwindPortIndex.SerpentIsle,
-				new Vector3(183.915f, 2.622f, -58.679f),
-				new Vector3(0f, 171.934f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.FireFishTown,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.SirenSong,
-					SailwindPortIndex.Sunspire,
-					SailwindPortIndex.FeyValley,
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.OldAnkhTown,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.Chronos
-				},
-				"Westernmost house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Chronos:
-					return "They must be rich if they can take a vacation here.";
-
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.FireFishTown:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.SirenSong:
-				case SailwindPortIndex.Sunspire:
-				case SailwindPortIndex.FeyValley:
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.OldAnkhTown:
-				case SailwindPortIndex.Oasis:
-					return "We'll check on cabin availability.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SirenSongEmptyHouseMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SirenSongEmptyHouseMission Instance = new();
-
-		private SirenSongEmptyHouseMission()
-			: base(
-				"siren_song_empty_house",
-				"Siren Song",
-				SailwindPortIndex.SirenSong,
-				new Vector3(16.545f, 1.400f, -21.654f),
-				new Vector3(0f, 250.853f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Night,
-				new[]
-				{
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.GoldRockCity,
-					SailwindPortIndex.KiciaBay
-				},
-				"Empty house")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.KiciaBay:
-					return "(You slip the letter under the door)";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class SunspireSpyglassMakerMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly SunspireSpyglassMakerMission Instance = new();
-
-		private SunspireSpyglassMakerMission()
-			: base(
-				"sunspire_spyglass_maker",
-				"Sunspire",
-				SailwindPortIndex.Sunspire,
-				new Vector3(37.768f, 6.183f, 133.613f),
-				new Vector3(0f, 67.185f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.AlchemistsIsland,
-					SailwindPortIndex.DragonCliffs,
-					SailwindPortIndex.FortAestrin,
-					SailwindPortIndex.AestraAbbey,
-					SailwindPortIndex.FireflyGrotto,
-					SailwindPortIndex.HappyBay,
-					SailwindPortIndex.NewPort,
-					SailwindPortIndex.KiciaBay,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.GoldRockCity
-				},
-				"Spyglass Maker")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "I'll make this my priority. Thank you for the letter.";
-
-				case SailwindPortIndex.AlchemistsIsland:
-				case SailwindPortIndex.DragonCliffs:
-				case SailwindPortIndex.FortAestrin:
-				case SailwindPortIndex.FireflyGrotto:
-				case SailwindPortIndex.HappyBay:
-				case SailwindPortIndex.NewPort:
-				case SailwindPortIndex.KiciaBay:
-				case SailwindPortIndex.GoldRockCity:
-				case SailwindPortIndex.Chronos:
-					return "I already have a two-month queue! Oh God...";
-
-				case SailwindPortIndex.AestraAbbey:
-					return "I wonder where they get all these coins...";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
-		}
-	}
-
-	internal sealed class TurtleIslandPonderingPeakMission
-		: AnonymousLetterMissionDefinition
-	{
-		internal static readonly TurtleIslandPonderingPeakMission Instance = new();
-
-		private TurtleIslandPonderingPeakMission()
-			: base(
-				"turtle_island_pondering_peak_tea_merchant",
-				"Turtle Island",
-				SailwindPortIndex.TurtleIsland,
-				new Vector3(2273.436f, 42.729f, 234.471f),
-				new Vector3(0f, 219.358f, 0f),
-				new Vector3(1.5f, 1.5f, 1.5f),
-				2287.5f,
-				new LetterDeliveryWindow(1f, 4f, "01-04"),
-				new[]
-				{
-					SailwindPortIndex.Oasis
-				},
-				"Pondering Peak white tea merchant")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			return GetOriginPortIndex(mission) == SailwindPortIndex.Oasis
-				? "You and your (Yawn)... Stupid secrecy. Can i go to sleep now?"
-				: UnexpectedOrigin(mission);
-		}
-	}
-
-	internal sealed class TurtleIslandSunShamanMission
-		: RegisteredLetterMissionDefinition
-	{
-		internal static readonly TurtleIslandSunShamanMission Instance = new();
-
-		private TurtleIslandSunShamanMission()
-			: base(
-				"turtle_island_sun_shaman",
-				"Turtle Island",
-				SailwindPortIndex.TurtleIsland,
-				new Vector3(-12.675f, 4.695f, 38.000f),
-				new Vector3(0f, 49.052f, 0f),
-				new Vector3(2.5f, 2.5f, 2.5f),
-				LetterDeliveryWindow.Day,
-				new[]
-				{
-					SailwindPortIndex.Onna,
-					SailwindPortIndex.Senna,
-					SailwindPortIndex.Neverdin,
-					SailwindPortIndex.AlAnkhAcademy,
-					SailwindPortIndex.Chronos,
-					SailwindPortIndex.Oasis,
-					SailwindPortIndex.FeyValley,
-					SailwindPortIndex.MountMalefic,
-					SailwindPortIndex.AlchemistsIsland,
-					SailwindPortIndex.SageHills,
-					SailwindPortIndex.OldAnkhTown
-				},
-				"Sun Shaman")
-		{
-		}
-
-		internal override string GetDeliveryDialogue(Mission mission)
-		{
-			switch (GetOriginPortIndex(mission))
-			{
-				case SailwindPortIndex.Onna:
-					return "....No.";
-
-				case SailwindPortIndex.Neverdin:
-				case SailwindPortIndex.AlAnkhAcademy:
-					return "Sun is good.";
-
-				case SailwindPortIndex.Senna:
-				case SailwindPortIndex.Chronos:
-				case SailwindPortIndex.Oasis:
-				case SailwindPortIndex.FeyValley:
-				case SailwindPortIndex.MountMalefic:
-				case SailwindPortIndex.AlchemistsIsland:
-				case SailwindPortIndex.SageHills:
-				case SailwindPortIndex.OldAnkhTown:
-					return "Uh-um.";
-
-				default:
-					return UnexpectedOrigin(mission);
-			}
 		}
 	}
 }

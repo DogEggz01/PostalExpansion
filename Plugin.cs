@@ -18,7 +18,7 @@ namespace PostalExpansion
 	{
 		internal const string PluginGuid = "com.DogEggz.postalexpansion";
 		internal const string PluginName = "Postal Expansion";
-		internal const string PluginVersion = "1.1.6";
+		internal const string PluginVersion = "1.1.8";
 
 		private const float DefaultRegularMailRewardMultiplier = 2f;
 		private const float DefaultRegularMailReputationMultiplier = 4.5f;
@@ -813,6 +813,7 @@ namespace PostalExpansion
 		private static MissionListUI patchedUi;
 		private static PostalMailTabButton mailButton;
 		private static bool mailMissions;
+		private static Mission[] ownPage;
 
 		internal static void EnsureMailButton(MissionListUI ui)
 		{
@@ -941,17 +942,40 @@ namespace PostalExpansion
 			}
 
 			UISoundPlayer.instance.PlayParchmentSound();
-			ShowFirstPage(ui);
+			ShowPage(ui, 0);
 			return true;
 		}
 
-		private static void ShowFirstPage(MissionListUI ui)
+		private static void ShowPage(MissionListUI ui, int page)
 		{
-			SetCurrentPage(ui, 0);
 			List<Mission> available = GetCurrentTabMissions(ui);
-			ui.DisplayMissions(GetPage(ui, available, 0));
+			page = Mathf.Clamp(page, 0, PageCountOf(ui, available.Count) - 1);
+			SetCurrentPage(ui, page);
+			Draw(ui, GetPage(ui, available, page));
+			SetCurrentPage(ui, page);
 			SetPageCount(ui, available.Count);
 			UpdatePageCountText(ui);
+		}
+
+		private static void Draw(MissionListUI ui, Mission[] page)
+		{
+			ownPage = page;
+			try
+			{
+				ui.DisplayMissions(page);
+			}
+			finally
+			{
+				ownPage = null;
+			}
+		}
+
+		internal static void KeepOwnPage(ref Mission[] missions)
+		{
+			if (ownPage != null)
+			{
+				missions = ownPage;
+			}
 		}
 
 		internal static bool TryChangePage(MissionListUI ui, int pageChange)
@@ -979,8 +1003,7 @@ namespace PostalExpansion
 			else
 			{
 				UISoundPlayer.instance.PlayParchmentSound();
-				ui.DisplayMissions(
-					GetPage(ui, GetCurrentTabMissions(ui), GetCurrentPage(ui)));
+				Draw(ui, GetPage(ui, GetCurrentTabMissions(ui), GetCurrentPage(ui)));
 			}
 
 			UpdatePageCountText(ui);
@@ -1009,7 +1032,7 @@ namespace PostalExpansion
 			}
 
 			PlayerMissions.AcceptMission(currentMission);
-			ShowFirstPage(missionListUi);
+			ShowPage(missionListUi, GetCurrentPage(missionListUi));
 			var detailsObject = DetailsUiField.GetValue(detailsUi) as GameObject;
 			if (detailsObject != null)
 			{
@@ -1218,12 +1241,16 @@ namespace PostalExpansion
 			return tab == PostalMissionTab.Mail ? mail : !mail;
 		}
 
-		private static void SetPageCount(MissionListUI ui, int missionCount)
+		private static int PageCountOf(MissionListUI ui, int missionCount)
 		{
-			int pageCount = Mathf.Max(
+			return Mathf.Max(
 				1,
 				Mathf.CeilToInt((float)missionCount / GetMissionPageSize(ui)));
-			CurrentPageCountField.SetValue(ui, pageCount);
+		}
+
+		private static void SetPageCount(MissionListUI ui, int missionCount)
+		{
+			CurrentPageCountField.SetValue(ui, PageCountOf(ui, missionCount));
 		}
 
 		private static void UpdatePageCountText(MissionListUI ui)
@@ -1896,6 +1923,14 @@ namespace PostalExpansion
 	[HarmonyPatch(typeof(MissionListUI), "DisplayMissions")]
 	internal static class MissionListUiDisplayMissionsPatch
 	{
+		internal const string DizzyFixesGuid = "com.dizzy.sailwind.fixes";
+
+		[HarmonyAfter(DizzyFixesGuid)]
+		private static void Prefix(ref Mission[] missions)
+		{
+			PostalMissionUi.KeepOwnPage(ref missions);
+		}
+
 		private static void Postfix(MissionListUI __instance)
 		{
 			PostalMissionUi.UpdateMissionHighlights(__instance);
@@ -2448,10 +2483,9 @@ namespace PostalExpansion
 			SpecialMailDisplay.BeginDelivery(__instance);
 		}
 
-		private static Exception Finalizer(Exception __exception)
+		private static void Finalizer()
 		{
 			SpecialMailDisplay.EndDelivery();
-			return __exception;
 		}
 	}
 

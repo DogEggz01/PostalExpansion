@@ -83,6 +83,11 @@ namespace PostalExpansion
 	{
 	}
 
+	public static class MailDeliveryDays
+	{
+		public static Func<Port, int, int> Adjust;
+	}
+
 	internal static class MailDueDateCalculator
 	{
 		internal static int Calculate(
@@ -94,12 +99,14 @@ namespace PostalExpansion
 			float missionDistance =
 				Mission.GetDistance(origin, destination);
 			return CalculateFromMissionDistance(
+				origin,
 				missionDistance,
 				mailGood,
 				baseSpeed);
 		}
 
 		internal static int CalculateFromMissionDistance(
+			Port origin,
 			float missionDistance,
 			Good mailGood,
 			float baseSpeed)
@@ -114,6 +121,12 @@ namespace PostalExpansion
 
 			divisor *= mailGood.requiredRepLevel == 1 ? 2.5f : 1.5f;
 			int deliveryDays = Mathf.Max(1, Mathf.RoundToInt(distance / divisor));
+			Func<Port, int, int> adjust = MailDeliveryDays.Adjust;
+			if (adjust != null)
+			{
+				deliveryDays = adjust(origin, deliveryDays);
+			}
+
 			return GameState.day + deliveryDays;
 		}
 	}
