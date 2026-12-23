@@ -224,7 +224,7 @@ namespace PostalExpansion
 				{
 					AddListMission(origin, destination, missions);
 				}
-				else if (!Contains(origin.GetDestinationPorts(), destination))
+				else
 				{
 					AddMission(origin, destination, missions);
 				}
